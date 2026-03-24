@@ -2,23 +2,25 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { cn } from "@/lib/utils";
-import { SignalingError } from "./ack";
-import { getApiOrigin } from "./env";
-import { useAgentAudio } from "./hooks/useAgentAudio";
-import { useJanusPublisherWebRtc } from "./hooks/useJanusPublisherWebRtc";
-import { useRoom } from "./hooks/useRoom";
-import { useSignaling } from "./hooks/useSignaling";
-import { TtsAudioPlayer } from "./tts-playback";
-import type { BridgeEnvelope, HealthResponse, Participant } from "./types";
+import { SignalingError } from "../ack";
+import { useAgentAudio } from "../hooks/useAgentAudio";
+import { useJanusPublisherWebRtc } from "../hooks/useJanusPublisherWebRtc";
+import { useRoom } from "../hooks/useRoom";
+import { useSignaling } from "../hooks/useSignaling";
+import { TtsAudioPlayer } from "../tts-playback";
+import type { BridgeEnvelope, HealthResponse, Participant, StudyRoom, User } from "../types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-export function ColearnDemo() {
-  const [apiOrigin, setApiOrigin] = useState(() => getApiOrigin());
-  const [jwt, setJwt] = useState("");
-  const [roomId, setRoomId] = useState("demo-room");
-  const [participantId, setParticipantId] = useState(() => `user-${Math.random().toString(36).slice(2, 9)}`);
-  const [displayName, setDisplayName] = useState("Host");
+export interface SessionPageProps {
+  apiOrigin: string;
+  accessToken: string;
+  user: User;
+  studyRoom: StudyRoom;
+  onLeaveSession: () => void;
+}
+
+export function SessionPage({ apiOrigin, accessToken, user, studyRoom, onLeaveSession }: SessionPageProps) {
+  const [displayName, setDisplayName] = useState(user.username);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [opsError, setOpsError] = useState<string | null>(null);
@@ -34,11 +36,19 @@ export function ColearnDemo() {
 
   const ttsPlayerRef = useRef(new TtsAudioPlayer());
   const lastTtsEventCountRef = useRef(0);
+  const joinAttemptedRef = useRef(false);
+  const socketRef = useRef<ReturnType<typeof useSignaling>["socket"]>(null);
+  const leaveRoomRef = useRef<(roomId: string, participantId: string) => Promise<unknown>>(async () => {});
+  const userIdRef = useRef(user.id);
+  userIdRef.current = user.id;
+  const studyRoomIdRef = useRef(studyRoom.id);
+  studyRoomIdRef.current = studyRoom.id;
 
   const { socket, status, lastError, connect, disconnect, checkHealth } = useSignaling({
     apiOrigin,
-    token: jwt,
+    token: accessToken,
   });
+  socketRef.current = socket;
 
   const {
     room,
@@ -55,6 +65,8 @@ export function ColearnDemo() {
     bridgeEvents,
   } = useRoom(socket);
 
+  leaveRoomRef.current = leaveRoom;
+
   const agentReady = agentRunning;
 
   const { capturing, error: audioError, clearError: clearAudioError } = useAgentAudio({
@@ -68,10 +80,49 @@ export function ColearnDemo() {
   const { publisherError, negotiating } = useJanusPublisherWebRtc({
     socket,
     roomId: joinedRoomId,
-    participantId: joinedRoomId ? participantId : null,
+    participantId: joinedRoomId ? user.id : null,
     mediaStream: publisherStream,
     active: publisherOn && !!publisherStream,
   });
+
+  useEffect(() => {
+    if (!socket) return;
+    if (!socket.connected && !socket.active) {
+      connect();
+    }
+  }, [socket, connect]);
+
+  useEffect(() => {
+    if (status !== "connected" || joinedRoomId || !socket?.connected || joinAttemptedRef.current) return;
+    joinAttemptedRef.current = true;
+    void (async () => {
+      try {
+        setOpsError(null);
+        await joinRoom({
+          roomId: studyRoom.id,
+          participantId: user.id,
+          name: displayName.trim() || user.username,
+        });
+        setJoinedRoomId(studyRoom.id);
+      } catch (e) {
+        joinAttemptedRef.current = false;
+        setOpsError(e instanceof SignalingError ? e.message : e instanceof Error ? e.message : String(e));
+      }
+    })();
+  }, [status, joinedRoomId, socket, studyRoom.id, user.id, user.username, displayName, joinRoom]);
+
+  useEffect(() => {
+    return () => {
+      const s = socketRef.current;
+      const roomId = studyRoomIdRef.current;
+      const uid = userIdRef.current;
+      if (s?.connected && roomId) {
+        void leaveRoomRef.current(roomId, uid).catch(() => {});
+      }
+      ttsPlayerRef.current.stop();
+      s?.disconnect();
+    };
+  }, []);
 
   const run = useCallback(async (label: string, fn: () => Promise<void>, errorTarget: "health" | "ops" = "ops") => {
     setBusy(label);
@@ -96,23 +147,18 @@ export function ColearnDemo() {
       "health",
     );
 
-  const onJoin = () =>
-    run("join", async () => {
-      setOpsError(null);
-      await joinRoom({ roomId, participantId, name: displayName });
-      setJoinedRoomId(roomId);
-    });
-
   const onLeave = () =>
     run("leave", async () => {
       if (!joinedRoomId) return;
       setOpsError(null);
-      await leaveRoom(joinedRoomId, participantId);
+      await leaveRoom(joinedRoomId, user.id);
       setJoinedRoomId(null);
       setMicOn(false);
       setPublisherOn(false);
       publisherStream?.getTracks().forEach(t => t.stop());
       setPublisherStream(null);
+      disconnect();
+      onLeaveSession();
     });
 
   const onStartAgent = () =>
@@ -120,7 +166,7 @@ export function ColearnDemo() {
       if (!joinedRoomId) return;
       const ack = await startAgent(joinedRoomId, agentName);
       if ("duplicate" in ack && ack.duplicate) {
-        setLastAgentAck("duplicate: agent already running for this room");
+        setLastAgentAck(`duplicate: agent already running (agentId=${ack.agentId ?? "null"})`);
       } else {
         const p = ack as Participant;
         setLastAgentAck(`started ${p.id} feedId=${p.feedId ?? "—"} handleId=${p.handleId ?? "—"}`);
@@ -147,9 +193,7 @@ export function ColearnDemo() {
       setPublisherOn(true);
     });
 
-  const canJoin = status === "connected" && joinedRoomId === null;
   const showJoined = joinedRoomId !== null;
-
   const botParticipant = useMemo(() => participants.find(p => p.type === "bot"), [participants]);
 
   useEffect(() => {
@@ -170,60 +214,37 @@ export function ColearnDemo() {
     lastTtsEventCountRef.current = complete.length;
   }, [bridgeEvents, playTts]);
 
-  useEffect(() => {
-    return () => {
-      ttsPlayerRef.current.stop();
-    };
-  }, []);
-
   return (
     <div className="mx-auto max-w-4xl space-y-6 p-6 text-left">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">Colearn Buddy client</h1>
-        <p className="text-muted-foreground text-sm mt-1">
-          Socket.IO signaling to the Nest gateway (default API{" "}
-          <code className="rounded bg-muted px-1 py-0.5 text-xs">http://localhost:3000</code>). Sign a JWT with the
-          same secret as the server (<code className="rounded bg-muted px-1 py-0.5 text-xs">JWT_SECRET</code>, often{" "}
-          <code className="rounded bg-muted px-1 py-0.5 text-xs">dev-secret</code> in dev).
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">Live session</h1>
+          <p className="text-muted-foreground text-sm mt-1">
+            Room <code className="rounded bg-muted px-1 text-xs">{studyRoom.name}</code> —{" "}
+            <span className="font-mono text-xs">{studyRoom.id}</span>
+          </p>
+        </div>
+        <Button type="button" variant="secondary" onClick={() => void onLeave()} disabled={!!busy}>
+          Back to study rooms
+        </Button>
       </div>
 
       <Card>
         <CardHeader>
           <CardTitle>Connection</CardTitle>
-          <CardDescription>
-            REST uses the same origin as Socket.IO. Server HTTP CORS is controlled by{" "}
-            <code className="text-xs">CORS_ORIGIN</code> (often <code className="text-xs">*</code> in dev).
-          </CardDescription>
+          <CardDescription>Socket uses the same JWT as REST. Auto-join runs when connected.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="api">API origin</Label>
-            <Input id="api" value={apiOrigin} onChange={e => setApiOrigin(e.target.value)} className="font-mono text-sm" />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="jwt">JWT</Label>
-            <textarea
-              id="jwt"
-              value={jwt}
-              onChange={e => setJwt(e.target.value)}
-              rows={3}
-              placeholder="Paste HS256 JWT…"
-              className={cn(
-                "w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm font-mono",
-                "placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              )}
-            />
-          </div>
+          <p className="text-sm text-muted-foreground">
+            API: <code className="text-xs">{apiOrigin}</code> — User <strong>{user.username}</strong> (
+            <span className="font-mono text-xs">{user.id}</span>)
+          </p>
           <div className="flex flex-wrap gap-2 items-center">
-            <Button type="button" onClick={connect} disabled={!jwt.trim() || status === "connected" || status === "connecting"}>
-              Connect
-            </Button>
-            <Button type="button" variant="secondary" onClick={disconnect} disabled={status === "disconnected"}>
-              Disconnect
-            </Button>
             <Button type="button" variant="outline" onClick={onHealth}>
               GET /health
+            </Button>
+            <Button type="button" variant="outline" onClick={() => connect()} disabled={status === "connected"}>
+              Reconnect socket
             </Button>
             <span className="text-sm text-muted-foreground">
               status: <strong className="text-foreground">{status}</strong>
@@ -239,42 +260,30 @@ export function ColearnDemo() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Room</CardTitle>
-          <CardDescription>Join before starting the agent or sending mic audio.</CardDescription>
+          <CardTitle>Display name</CardTitle>
+          <CardDescription>Sent with join-room (server may fall back to username if empty).</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Input value={displayName} onChange={e => setDisplayName(e.target.value)} disabled={showJoined} />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Media room</CardTitle>
+          <CardDescription>Ephemeral participants for WebRTC + agent (study room UUID = Socket roomId).</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor="room">Room ID</Label>
-              <Input id="room" value={roomId} onChange={e => setRoomId(e.target.value)} className="font-mono text-sm" />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="pid">Participant ID</Label>
-              <Input id="pid" value={participantId} onChange={e => setParticipantId(e.target.value)} className="font-mono text-sm" />
-            </div>
-            <div className="space-y-2 sm:col-span-2">
-              <Label htmlFor="dname">Display name</Label>
-              <Input id="dname" value={displayName} onChange={e => setDisplayName(e.target.value)} />
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button type="button" onClick={onJoin} disabled={!canJoin || !!busy}>
-              Join room
-            </Button>
-            <Button type="button" variant="secondary" onClick={onLeave} disabled={!showJoined || !!busy}>
-              Leave room
-            </Button>
-            {busy && <span className="text-sm text-muted-foreground self-center">{busy}…</span>}
-          </div>
           {opsError && <p className="text-sm text-destructive">{opsError}</p>}
           {lastRoomError && <p className="text-sm text-destructive">{lastRoomError}</p>}
           {showJoined && (
             <p className="text-sm">
-              Joined <code className="rounded bg-muted px-1">{joinedRoomId}</code> — your Janus{" "}
-              <code className="rounded bg-muted px-1">feedId</code>:{" "}
+              Joined — Janus <code className="rounded bg-muted px-1 text-xs">feedId</code>:{" "}
               <strong>{myFeedId ?? "—"}</strong>
             </p>
           )}
+          {!showJoined && status === "connected" && <p className="text-sm text-muted-foreground">Joining room…</p>}
+          {busy && <p className="text-sm text-muted-foreground">{busy}…</p>}
         </CardContent>
       </Card>
 
@@ -282,8 +291,8 @@ export function ColearnDemo() {
         <CardHeader>
           <CardTitle>Agent</CardTitle>
           <CardDescription>
-            <code className="text-xs">start-agent</code> is idempotent; duplicate starts return{" "}
-            <code className="text-xs">duplicate: true</code>.
+            Order: join-room → (optional Janus publisher) → start-agent → mic. Duplicate start returns{" "}
+            <code className="text-xs">agentId</code>.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -306,7 +315,9 @@ export function ColearnDemo() {
               Mic → agent (<code className="text-xs">agent-audio-chunk</code>, 16 kHz PCM16)
             </label>
             {capturing && !agentSpeaking && <span className="text-xs text-muted-foreground">capturing</span>}
-            {capturing && agentSpeaking && <span className="text-xs text-amber-500 font-medium">muted — agent speaking</span>}
+            {capturing && agentSpeaking && (
+              <span className="text-xs text-amber-500 font-medium">muted — agent speaking</span>
+            )}
           </div>
           {!agentReady && showJoined && (
             <p className="text-xs text-muted-foreground">Start the agent before enabling the mic.</p>
@@ -321,7 +332,7 @@ export function ColearnDemo() {
           )}
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={playTts} onChange={e => setPlayTts(e.target.checked)} />
-            Play <code className="text-xs">tts_chunk_out</code> locally (Web Audio)
+            Play <code className="text-xs">tts_audio_complete</code> locally (WAV, decodeAudioData)
           </label>
         </CardContent>
       </Card>
@@ -330,10 +341,7 @@ export function ColearnDemo() {
         <CardHeader>
           <CardTitle>Janus publisher (WebRTC)</CardTitle>
           <CardDescription>
-            Publishes your camera + mic to Janus via <code className="text-xs">webrtc-offer</code> (
-            <code className="text-xs">role: publisher</code>). Subscribing to other feeds in VideoRoom is not on this
-            Socket.IO gateway—use a backend subscriber attach or <code className="text-xs">janus.js</code> against your
-            Janus WebSocket (e.g. <code className="text-xs">ws://…:8188</code>).
+            Uses <code className="text-xs">fromParticipantId</code> = your user id for ICE/trickle.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -348,10 +356,7 @@ export function ColearnDemo() {
       <Card>
         <CardHeader>
           <CardTitle>Participants &amp; transcripts</CardTitle>
-          <CardDescription>
-            <code className="text-xs">participant-joined</code> / <code className="text-xs">room-updated</code> /{" "}
-            <code className="text-xs">agent-bridge-event</code>
-          </CardDescription>
+          <CardDescription>Socket events for this study room.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="overflow-x-auto rounded-md border">
@@ -392,7 +397,7 @@ export function ColearnDemo() {
             </p>
           )}
           <div className="flex justify-between items-center">
-            <h3 className="text-sm font-medium">Transcripts</h3>
+            <h3 className="text-sm font-medium">Live transcripts (bridge)</h3>
             <Button type="button" variant="ghost" size="sm" onClick={clearTranscripts}>
               Clear
             </Button>
@@ -418,4 +423,4 @@ export function ColearnDemo() {
   );
 }
 
-export default ColearnDemo;
+export default SessionPage;

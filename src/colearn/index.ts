@@ -1,8 +1,18 @@
 export { emitAck, SignalingError, type SocketAck } from "./ack";
 export { createSignalingSocket, type CreateSignalingSocketOptions } from "./create-signaling-socket";
 export { getApiOrigin } from "./env";
+export { ColearnApp } from "./ColearnApp";
+export { ApiError, apiFetch } from "./api/client";
+export * as authApi from "./api/auth";
+export * as roomsApi from "./api/rooms";
+export * as materialsApi from "./api/materials";
+export * as interactionsApi from "./api/interactions";
 export { useAgentAudio } from "./hooks/useAgentAudio";
+export { useAuth, formatAuthError } from "./hooks/useAuth";
+export { useInteractions } from "./hooks/useInteractions";
 export { useJanusPublisherWebRtc } from "./hooks/useJanusPublisherWebRtc";
+export { useMaterials } from "./hooks/useMaterials";
 export { useRoom, type UseRoomResult } from "./hooks/useRoom";
 export { useSignaling, type SignalingStatus, type UseSignalingResult } from "./hooks/useSignaling";
+export { useStudyRooms } from "./hooks/useStudyRooms";
 export * from "./types";

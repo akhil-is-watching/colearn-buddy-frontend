@@ -1,4 +1,72 @@
+// --- REST / HTTP (FRONTEND_INTEGRATION.md) ---
+
 export type ParticipantType = "human" | "bot";
+
+export interface User {
+  id: string;
+  username: string;
+}
+
+export interface AuthResponse {
+  accessToken: string;
+  user: User;
+}
+
+export interface StudyRoom {
+  id: string;
+  name: string;
+  ownerId: string;
+  createdAt: string;
+}
+
+export type StudyRoomMemberRole = "owner" | "member";
+
+export interface StudyRoomMember {
+  id: string;
+  studyRoomId: string;
+  userId: string;
+  role: StudyRoomMemberRole;
+  joinedAt: string;
+  user: User;
+}
+
+export interface StudyRoomDetail extends StudyRoom {
+  members: StudyRoomMember[];
+}
+
+export interface Material {
+  id: string;
+  studyRoomId: string;
+  uploadedByUserId: string;
+  filename: string;
+  mimeType: string;
+  createdAt: string;
+}
+
+export type InteractionRole = "user" | "assistant";
+
+export interface AgentInteraction {
+  id: string;
+  studyRoomId: string;
+  userId: string | null;
+  role: InteractionRole;
+  content: string;
+  createdAt: string;
+}
+
+export interface LiveSessionParticipant {
+  id: string;
+  displayName: string;
+  type: ParticipantType;
+}
+
+export interface LiveSession {
+  active: boolean;
+  participantCount: number;
+  participants: LiveSessionParticipant[];
+}
+
+// --- Socket / media ---
 
 /** Mirrors backend Participant where relevant for the client. */
 export interface Participant {
@@ -94,9 +162,10 @@ export const INBOUND_EVENTS = {
   iceCandidate: "ice-candidate",
 } as const;
 
+/** For humans, `participantId` is ignored by server (JWT user id is used); still send `user.id` for leave-room parity. */
 export interface JoinRoomBody {
   roomId: string;
-  participantId: string;
+  participantId?: string;
   name: string;
   type?: ParticipantType;
 }
@@ -147,7 +216,7 @@ export interface StartAgentBody {
   name?: string;
 }
 
-export type StartAgentAckData = Participant | { duplicate: true };
+export type StartAgentAckData = Participant | { duplicate: true; agentId: string | null };
 
 export interface StopAgentBody {
   roomId: string;
